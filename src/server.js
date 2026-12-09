@@ -10,6 +10,7 @@ import { fileURLToPath } from 'node:url';
 import path from 'node:path';
 import { createStore } from './store.js';
 import { createApp } from './app.js';
+import { loadConfig } from './config.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const SEED_PATH = path.join(__dirname, '..', 'fixtures', 'solution-architect', 'seed.json');
@@ -22,12 +23,15 @@ function loadSeed() {
 
 function main() {
   const seed = loadSeed();
+  // Loaded once at startup so config.js's own rule (never log/print apiKey)
+  // is the only place that ever touches the secret value.
+  const config = loadConfig(seed);
   const store = createStore(seed);
   const app = createApp(store);
   const server = createServer(app);
   server.listen(PORT, () => {
     // eslint-disable-next-line no-console
-    console.log(`Listening on http://localhost:${PORT}`);
+    console.log(`Listening on http://localhost:${PORT} (notification_mode=${config.notificationMode})`);
   });
   return server;
 }
