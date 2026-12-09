@@ -111,3 +111,14 @@ export function retry(store, deliveryId) {
   if (!delivery) throw new UnknownDelivery(deliveryId);
   return attemptDelivery(store, delivery);
 }
+
+/**
+ * Read-only lookup, so a failed delivery is actually observable (e.g. over
+ * HTTP) rather than only inferable — added during integration, since neither
+ * create() nor decide() returns delivery state in their own response body.
+ */
+export function getDelivery(store, deliveryId) {
+  const delivery = (store.deliveries ?? []).find((d) => d.id === deliveryId);
+  if (!delivery) throw new UnknownDelivery(deliveryId);
+  return delivery;
+}

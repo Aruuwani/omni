@@ -7,7 +7,7 @@
 
 import { resolveIdentity, UnknownIdentity } from './auth.js';
 import { create, decide, ValidationError, ForbiddenError, NotFoundError } from './requests.js';
-import { retry, UnknownDelivery } from './notify.js';
+import { retry, UnknownDelivery, getDelivery } from './notify.js';
 
 const IDENTITY_HEADER = 'x-test-identity';
 
@@ -73,6 +73,13 @@ export function createApp(store) {
         // though notify.retry itself doesn't take an actor today.
         resolveIdentity(store, idHeader);
         const delivery = retry(store, retryMatch[1]);
+        return sendJson(res, 200, delivery);
+      }
+
+      const deliveryMatch = url.pathname.match(/^\/deliveries\/([^/]+)$/);
+      if (req.method === 'GET' && deliveryMatch) {
+        resolveIdentity(store, idHeader);
+        const delivery = getDelivery(store, deliveryMatch[1]);
         return sendJson(res, 200, delivery);
       }
 
