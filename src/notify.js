@@ -16,6 +16,43 @@ export class ValidationError extends Error {
 const VALID_KINDS = new Set(['approval_needed', 'request_decided']);
 
 /**
+ * Fixed notification templates. Deterministic by construction: pure string
+ * interpolation over fields already on the request, so the same
+ * (request, kind) always renders a byte-identical message. No model call, no
+ * clock read, no randomness — "deterministic language generation" here means
+ * exactly this, not a generated-then-frozen string.
+ *
+ * These carry the MINIMUM request details needed to act: which request, where,
+ * the requested wall-clock time and its zone, who asked (so a manager has
+ * context), and the outcome once decided. Deliberately absent: anything under
+ * seed `config`, any other user's record, and any other tenant's data.
+ *
+ * Note the use of `local_time` + `zone` rather than `utc`: seeded request
+ * `A-101` carries no `utc` field at all (see EVIDENCE.md check 9), so a
+ * template reading `request.utc` would interpolate the literal string
+ * "undefined" into a real manager's notification. Rendering the wall-clock
+ * time the requester actually asked for is both safer and more useful to a
+ * human reader.
+ */
+const NOTIFICATION_TEMPLATES = {
+  approval_needed: (r) =>
+    `Booking change ${r.id} at ${r.location} needs approval: `
+    + `${r.local_time} ${r.zone} (requested by ${r.requester}).`,
+  request_decided: (r) =>
+    `Booking change ${r.id} at ${r.location} was ${r.status}: `
+    + `${r.local_time} ${r.zone}.`,
+};
+
+/**
+ * Render the notification text for a request/kind pair.
+ */
+function renderNotification(request, kind) {
+  const template = NOTIFICATION_TEMPLATES[kind];
+  if (!template) throw new ValidationError(`Unknown notification kind: ${kind}`);
+  return template(request);
+}
+
+/**
  * Compute the recipient id(s) for a notification kind on a given request.
  * Kept as its own function so the "never a static list" rule is visibly
  * enforced in one place.
@@ -57,6 +94,10 @@ function recordDelivery(store, request, kind, recipient) {
       recipient,
       status: 'pending',
       attempts: 0,
+      // Rendered once, when the row is created, and never recomputed: a retry
+      // must resend the message that was composed for the original event, not
+      // re-derive it from a request whose state may have moved on since.
+      text: renderNotification(request, kind),
     };
     store.deliveries.push(delivery);
   }
