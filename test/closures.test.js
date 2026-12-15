@@ -1,0 +1,232 @@
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+
+import { resolveIdentity } from '../src/auth.js';
+import {
+  addClosure,
+  isLocationClosedOnInstant,
+  ValidationError as ClosuresValidationError,
+  ForbiddenError,
+} from '../src/closures.js';
+import { create, LocationClosedError, ValidationError } from '../src/requests.js';
+import { AmbiguousLocalTime } from '../src/time.js';
+import { makeFakeStore } from './helpers/fake-store.js';
+
+// No seeded user has role `owner`, so one is added through the helper's
+// `users` override (the helper itself is not edited).
+function makeStore() {
+  return makeFakeStore({
+    users: [
+      { id: 'staff-a', tenant: 'A', role: 'staff', locations: ['A1', 'A2'] },
+      { id: 'manager-a1', tenant: 'A', role: 'manager', locations: ['A1'], notification_enabled: true },
+      { id: 'manager-a2', tenant: 'A', role: 'manager', locations: ['A2'], notification_enabled: false },
+      { id: 'manager-a3', tenant: 'A', role: 'manager', locations: ['A3'], notification_enabled: true },
+      { id: 'owner-a1', tenant: 'A', role: 'owner', locations: ['A1'] },
+      { id: 'manager-b', tenant: 'B', role: 'manager', locations: ['B1'], notification_enabled: true },
+    ],
+  });
+}
+
+const as = (store, id) => resolveIdentity(store, id);
+const loc = (store, id) => store.getLocation(id);
+
+// --- storage -------------------------------------------------------------
+
+test('isLocationClosedOnInstant on a store with no closures key is false and initialises it', () => {
+  const store = makeStore();
+  assert.equal(store.closures, undefined);
+  assert.equal(isLocationClosedOnInstant(store, loc(store, 'A1'), '2026-12-25T10:00:00Z'), false);
+  assert.deepEqual(store.closures, []);
+});
+
+// --- addClosure: who and what --------------------------------------------
+
+test('a manager can mark a date; tenant and created_by come from the identity', () => {
+  const store = makeStore();
+  const row = addClosure(store, as(store, 'manager-a1'), 'A1', { date: '2026-12-25', reason: ' Christmas ' });
+
+  assert.equal(row.tenant, 'A');
+  assert.equal(row.location, 'A1');
+  assert.equal(row.date, '2026-12-25');
+  assert.equal(row.reason, 'Christmas');
+  assert.equal(row.created_by, 'manager-a1');
+});
+
+test('an owner can mark a date', () => {
+  const store = makeStore();
+  const row = addClosure(store, as(store, 'owner-a1'), 'A1', { date: '2026-12-25' });
+  assert.equal(row.created_by, 'owner-a1');
+  assert.equal(row.reason, null);
+});
+
+test('staff cannot mark a closure', () => {
+  const store = makeStore();
+  assert.throws(() => addClosure(store, as(store, 'staff-a'), 'A1', { date: '2026-12-25' }), ForbiddenError);
+});
+
+test('cross-tenant: manager-b cannot close an Ember Table location', () => {
+  const store = makeStore();
+  assert.throws(() => addClosure(store, as(store, 'manager-b'), 'A1', { date: '2026-12-25' }), ForbiddenError);
+});
+
+test('same tenant but unassigned location is forbidden', () => {
+  const store = makeStore();
+  assert.throws(() => addClosure(store, as(store, 'manager-a3'), 'A1', { date: '2026-12-25' }), ForbiddenError);
+});
+
+test('unknown location is a validation error', () => {
+  const store = makeStore();
+  assert.throws(
+    () => addClosure(store, as(store, 'manager-a1'), 'NOPE', { date: '2026-12-25' }),
+    ClosuresValidationError,
+  );
+});
+
+test('tenant/location/created_by are never taken from the body', () => {
+  const store = makeStore();
+  const row = addClosure(store, as(store, 'manager-a1'), 'A1', {
+    date: '2026-12-25', tenant: 'B', location: 'B1', created_by: 'manager-b',
+  });
+  assert.equal(row.tenant, 'A');
+  assert.equal(row.location, 'A1');
+  assert.equal(row.created_by, 'manager-a1');
+});
+
+test('malformed dates are rejected and store nothing', () => {
+  const store = makeStore();
+  const manager = as(store, 'manager-a1');
+  const bad = ['25-12-2026', '2026-2-3', '2026-13-01', '2026-02-30', '', undefined, new Date(), 20261225];
+
+  for (const date of bad) {
+    assert.throws(() => addClosure(store, manager, 'A1', { date }), ClosuresValidationError, `date ${String(date)}`);
+  }
+  assert.throws(() => addClosure(store, manager, 'A1', undefined), ClosuresValidationError);
+  assert.throws(() => addClosure(store, manager, 'A1', { date: '2026-12-25', reason: '  ' }), ClosuresValidationError);
+  assert.deepEqual(store.closures, []);
+});
+
+test('marking the same date twice is idempotent', () => {
+  const store = makeStore();
+  const a = addClosure(store, as(store, 'manager-a1'), 'A1', { date: '2026-12-25' });
+  const b = addClosure(store, as(store, 'owner-a1'), 'A1', { date: '2026-12-25' });
+  assert.equal(a.id, b.id);
+  assert.equal(store.closures.length, 1);
+});
+
+// --- isLocationClosedOnInstant: the date is read in the LOCATION's zone ---
+
+test('zone shift east: 19:00Z on 24 Dec is already 25 Dec in Kolkata', () => {
+  const store = makeStore();
+  addClosure(store, as(store, 'manager-a1'), 'A1', { date: '2026-12-25' });
+  const a1 = loc(store, 'A1'); // Asia/Kolkata, UTC+05:30
+
+  assert.equal(isLocationClosedOnInstant(store, a1, '2026-12-24T19:00:00Z'), true);
+  assert.equal(isLocationClosedOnInstant(store, a1, '2026-12-24T18:29:59Z'), false);
+  assert.equal(isLocationClosedOnInstant(store, a1, '2026-12-25T18:29:59Z'), true);
+  assert.equal(isLocationClosedOnInstant(store, a1, '2026-12-25T18:30:00Z'), false);
+});
+
+test('zone shift west: 02:00Z on 25 Dec is still 24 Dec in New York', () => {
+  const store = makeStore();
+  addClosure(store, as(store, 'manager-a2'), 'A2', { date: '2026-12-24' });
+  const a2 = loc(store, 'A2'); // America/New_York, UTC-05:00 in December
+
+  assert.equal(isLocationClosedOnInstant(store, a2, '2026-12-25T02:00:00Z'), true);
+  assert.equal(isLocationClosedOnInstant(store, a2, '2026-12-25T05:00:00Z'), false);
+});
+
+test('DST fall-back day is read off real zone data, not a fixed offset', () => {
+  const store = makeStore();
+  addClosure(store, as(store, 'manager-a2'), 'A2', { date: '2026-11-01' });
+  const a2 = loc(store, 'A2'); // fall-back 2026-11-01 06:00Z; 25-hour local day
+
+  assert.equal(isLocationClosedOnInstant(store, a2, '2026-11-01T03:59:00Z'), false); // 31 Oct 23:59 EDT
+  assert.equal(isLocationClosedOnInstant(store, a2, '2026-11-01T04:00:00Z'), true);  // 00:00 EDT
+  assert.equal(isLocationClosedOnInstant(store, a2, '2026-11-02T04:59:00Z'), true);  // 23:59 EST
+  assert.equal(isLocationClosedOnInstant(store, a2, '2026-11-02T05:00:00Z'), false); // 00:00 EST, 2 Nov
+});
+
+test('closures do not leak to a sibling location or another tenant', () => {
+  const store = makeStore();
+  addClosure(store, as(store, 'manager-a1'), 'A1', { date: '2026-12-25' });
+
+  // A2 (New York) at 12:00Z on 25 Dec is also 25 Dec locally, yet still open.
+  assert.equal(isLocationClosedOnInstant(store, loc(store, 'A2'), '2026-12-25T12:00:00Z'), false);
+  assert.equal(isLocationClosedOnInstant(store, loc(store, 'B1'), '2026-12-25T12:00:00Z'), false);
+});
+
+test('a bad instant or a zoneless location is a validation error, not a server-zone guess', () => {
+  const store = makeStore();
+  assert.throws(() => isLocationClosedOnInstant(store, loc(store, 'A1'), 'not a date'), ClosuresValidationError);
+  assert.throws(() => isLocationClosedOnInstant(store, { id: 'X', tenant: 'A' }, '2026-12-25T00:00:00Z'), ClosuresValidationError);
+  assert.throws(() => isLocationClosedOnInstant(store, { id: 'X', tenant: 'A', zone: 'Mars/Olympus' }, '2026-12-25T00:00:00Z'), ClosuresValidationError);
+});
+
+// --- enforcement in requests.create() ---------------------------------------
+
+function booking(overrides = {}) {
+  return {
+    location: 'A1',
+    local_time: '2026-12-25 09:00',
+    zone: 'Asia/Kolkata',
+    offset: '+05:30',
+    ...overrides,
+  };
+}
+
+test('create() refuses a booking on a closed date: clear error, no row, no notification', () => {
+  const store = makeStore();
+  addClosure(store, as(store, 'manager-a1'), 'A1', { date: '2026-12-25', reason: 'Christmas' });
+
+  let err;
+  try {
+    create(store, as(store, 'staff-a'), booking());
+  } catch (e) {
+    err = e;
+  }
+
+  assert.ok(err instanceof LocationClosedError);
+  assert.ok(err instanceof ValidationError, 'must stay a ValidationError so app.js maps it to 400');
+  assert.match(err.message, /A1/);
+  assert.match(err.message, /2026-12-25/);
+  assert.match(err.message, /Asia\/Kolkata/);
+  assert.match(err.message, /Christmas/);
+  assert.equal(store.requests.length, 0);
+  assert.equal(store.deliveries.length, 0);
+});
+
+test('create() on an open date still succeeds', () => {
+  const store = makeStore();
+  addClosure(store, as(store, 'manager-a1'), 'A1', { date: '2026-12-25' });
+
+  const request = create(store, as(store, 'staff-a'), booking({ local_time: '2026-12-26 09:00' }));
+  assert.equal(request.status, 'pending');
+  assert.equal(store.requests.length, 1);
+});
+
+test('the date is the location\'s, not the booking body\'s zone', () => {
+  const store = makeStore();
+  addClosure(store, as(store, 'manager-a1'), 'A1', { date: '2026-12-25' });
+
+  // 24 Dec 20:00 in New York is 25 Dec 06:30 in Kolkata: open by the body's
+  // calendar, closed by the location's.
+  assert.throws(
+    () => create(store, as(store, 'staff-a'), booking({
+      local_time: '2026-12-24 20:00', zone: 'America/New_York', offset: '-05:00',
+    })),
+    LocationClosedError,
+  );
+  assert.equal(store.requests.length, 0);
+});
+
+test('an ambiguous local time still raises AmbiguousLocalTime first', () => {
+  const store = makeStore();
+  addClosure(store, as(store, 'manager-a2'), 'A2', { date: '2026-11-01' });
+
+  assert.throws(
+    () => create(store, as(store, 'staff-a'), {
+      location: 'A2', local_time: '2026-11-01 01:30', zone: 'America/New_York',
+    }),
+    AmbiguousLocalTime,
+  );
+});
