@@ -12,37 +12,13 @@
 //
 // Nothing here reads or writes anything under seed `config`.
 
-// These three error classes intentionally duplicate the ones in
-// src/requests.js. requests.js declares its own set rather than importing a
-// shared module, and notify.js independently re-declares ValidationError, so
-// there is no shared errors module to import; this package owns only
-// src/waitlist.js and may not add or edit one. Duplication is the ownership
-// boundary, not copy-paste drift.
-//
-// Consequence worth flagging: app.js's statusForError maps 4xx via
-// `instanceof` against the requests.js classes, so these would fall through to
-// 500 there. Moot today — the waitlist has no HTTP routes yet (out of scope).
+import { ValidationError, ForbiddenError, NotFoundError } from './requests.js';
 
-export class ValidationError extends Error {
-  constructor(message) {
-    super(message);
-    this.name = 'ValidationError';
-  }
-}
-
-export class ForbiddenError extends Error {
-  constructor(message) {
-    super(message);
-    this.name = 'ForbiddenError';
-  }
-}
-
-export class NotFoundError extends Error {
-  constructor(message) {
-    super(message);
-    this.name = 'NotFoundError';
-  }
-}
+// Re-exported so callers (and tests) can import every waitlist error from here.
+// These are the SAME classes requests.js exports, so app.js's `instanceof`-based
+// statusForError maps them to 400/403/404 once the waitlist is routed.
+// requests.js does not import this module, so there is no import cycle.
+export { ValidationError, ForbiddenError, NotFoundError };
 
 /** Statuses a party may be moved to after being added. */
 const TERMINAL_STATUSES = new Set(['seated', 'left']);
@@ -99,7 +75,8 @@ function authorizeLocation(store, actor, locationId) {
  * usable sort key nor tie-free when two parties are added in the same
  * millisecond. A monotonic integer, read from the entries themselves rather
  * than from `length`, also survives any future removal from the array without
- * reissuing an id.
+ * reissuing an id. The counter is global across tenants and locations, so ids
+ * within one location are ordered but not contiguous.
  */
 function nextSeq(store) {
   return entries(store).reduce((max, e) => Math.max(max, e.seq ?? 0), 0) + 1;
@@ -152,7 +129,7 @@ export function addParty(store, actor, locationId, body) {
 
   list.push(entry);
 
-  return entry;
+  return { ...entry };
 }
 
 /**
@@ -174,7 +151,9 @@ export function listWaitlist(store, actor, locationId) {
   // tenants even if two tenants somehow shared a location id.
   return list
     .filter((e) => e.tenant === actor.tenant && e.location === location.id)
-    .sort((a, b) => a.seq - b.seq);
+    .sort((a, b) => a.seq - b.seq)
+    // Copies, so a caller cannot edit stored status/seq/tenant in place.
+    .map((e) => ({ ...e }));
 }
 
 /**
@@ -194,11 +173,14 @@ export function listWaitlist(store, actor, locationId) {
 export function updatePartyStatus(store, actor, locationId, entryId, status) {
   const list = entries(store);
 
+  // Authorize first: validating status before authorization would let a caller
+  // with no access to the location tell good input from bad by whether they
+  // get a ValidationError or a ForbiddenError.
+  const location = authorizeLocation(store, actor, locationId);
+
   if (!TERMINAL_STATUSES.has(status)) {
     throw new ValidationError(`Invalid status: ${String(status)}`);
   }
-
-  const location = authorizeLocation(store, actor, locationId);
 
   // Looked up within the authorized tenant+location rather than globally by
   // id: a global lookup followed by a tenant check would reveal, through the
@@ -213,10 +195,10 @@ export function updatePartyStatus(store, actor, locationId, entryId, status) {
 
   if (TERMINAL_STATUSES.has(entry.status)) {
     // Already seated or left: no-op, so a double tap at the front desk is safe.
-    return entry;
+    return { ...entry };
   }
 
   entry.status = status;
 
-  return entry;
+  return { ...entry };
 }

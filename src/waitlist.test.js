@@ -405,3 +405,42 @@ test('a user from another tenant gets NotFoundError (not Forbidden) for another 
   assert.ok(!(err instanceof ForbiddenError));
   assert.equal(entry.status, 'waiting');
 });
+
+// --- fixes from code review ----------------------------------------------------
+
+test('returned entries are copies: editing one cannot change stored state', () => {
+  const store = makeStore();
+  const staff = resolveIdentity(store, 'staff-a');
+
+  const added = addParty(store, staff, 'A1', { name: 'Rao', party_size: 2 });
+  added.status = 'seated';
+  added.tenant = 'B';
+  assert.equal(store.waitlist[0].status, 'waiting');
+  assert.equal(store.waitlist[0].tenant, 'A');
+
+  const listed = listWaitlist(store, staff, 'A1')[0];
+  listed.status = 'left';
+  assert.equal(store.waitlist[0].status, 'waiting');
+
+  const updated = updatePartyStatus(store, staff, 'A1', added.id, 'seated');
+  updated.status = 'waiting';
+  assert.equal(store.waitlist[0].status, 'seated');
+});
+
+test('an unauthorized caller gets Forbidden even for an invalid status', () => {
+  const store = makeStore();
+  const staff = resolveIdentity(store, 'staff-a');
+  const cedarManager = resolveIdentity(store, 'manager-b');
+  const entry = addParty(store, staff, 'A1', { name: 'Rao', party_size: 2 });
+
+  for (const status of ['seated', 'bogus']) {
+    assert.throws(() => updatePartyStatus(store, cedarManager, 'A1', entry.id, status), ForbiddenError);
+  }
+});
+
+test('waitlist errors are the same classes requests.js exports', async () => {
+  const requests = await import('./requests.js');
+  assert.equal(ValidationError, requests.ValidationError);
+  assert.equal(ForbiddenError, requests.ForbiddenError);
+  assert.equal(NotFoundError, requests.NotFoundError);
+});
