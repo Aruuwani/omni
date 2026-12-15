@@ -60,7 +60,7 @@ embedded=$(gzip -dc "$TARBALL" | head -c 4096 | grep -a -o 'comment=[0-9a-f]\{40
 
 log "unpack (aside; the live release is not touched)"
 sudo rm -rf "$STAGE"; sudo install -d -o omni -g omni "$STAGE"
-sudo -u omni tar -xzf "$TARBALL" -C "$STAGE"
+sudo -u omni tar -xz -C "$STAGE" < "$TARBALL"   # read as root via stdin: the temp file is root-only
 echo "$sha" | sudo -u omni tee "$STAGE/VERSION" >/dev/null
 
 if [ -f "$STAGE/prisma/schema.prisma" ]; then
