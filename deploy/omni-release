@@ -1,0 +1,121 @@
+#!/usr/bin/env bash
+# Server-side release step, installed root-owned at /usr/local/bin/omni-release.
+#   ssh host "sudo /usr/local/bin/omni-release release <40-hex-sha>" < omni-<sha>.tgz
+# The tarball comes from the `release` GitHub workflow (after its CI gate).
+# Actions cannot reach this server, so this last hop is run by a person.
+#
+# Order: verify tarball is that commit -> unpack aside -> deps -> tests -> migrate
+#        -> install config -> switch `current` -> restart -> smoke test.
+# Any failure BEFORE the switch leaves the live release untouched. A failed smoke
+# test switches back to the previous release and smoke-tests that too.
+# One release at a time (flock). Re-running the already-live SHA is a no-op.
+set -euo pipefail
+
+ROOT=/srv/omni
+pm2() { sudo -u omni env PM2_HOME=/var/lib/omni-pm2 HOME=/var/lib/omni-pm2 pm2 "$@" 9>&-; }  # 9>&-: never leak the lock fd into the pm2 daemon
+log() { echo "[release ${sha:-?}] $*"; }
+
+read -r cmd sha extra <<<"${SSH_ORIGINAL_COMMAND:-$*}"
+if [ "${cmd:-}" != release ] || ! [[ "${sha:-}" =~ ^[0-9a-f]{40}$ ]] || [ -n "${extra:-}" ]; then
+  echo "refused: expected 'release <40-hex-sha>'" >&2; exit 2
+fi
+
+exec 9>/var/lib/omni-release.lock
+flock -n 9 || { echo "another release is running" >&2; exit 3; }
+
+REL=$ROOT/releases/$sha
+PREV=$(readlink -f "$ROOT/current" 2>/dev/null || true)
+
+smoke() {
+  local code i
+  for i in $(seq 1 20); do   # any HTTP status means it is listening
+    curl -s -m 2 -o /dev/null http://127.0.0.1:3000/ && break
+    sleep 1
+  done
+  code=$(curl -s -m 3 -o /dev/null -w '%{http_code}' -X POST http://127.0.0.1:3000/requests \
+         -H 'x-test-identity: nobody' -H 'content-type: application/json' -d '{}')
+  [ "$code" = 401 ] || { echo "expected 401 for unknown identity, got $code"; return 1; }
+  # A real booking: the store is in memory and has no uniqueness rule, so this
+  # cannot conflict between releases and disappears on restart.
+  code=$(curl -s -m 5 -o /dev/null -w '%{http_code}' -X POST http://127.0.0.1:3000/requests \
+         -H 'x-test-identity: staff-a' -H 'content-type: application/json' \
+         -d '{"location":"A1","local_time":"2026-12-28 09:00","zone":"Asia/Kolkata","offset":"+05:30"}')
+  [ "$code" = 201 ] || { echo "expected 201 for a booking, got $code"; return 1; }
+}
+
+if [ -n "$PREV" ] && [ "$PREV" = "$(readlink -f "$REL" 2>/dev/null || echo none)" ]; then
+  log "already live; nothing to do"
+  smoke && log "smoke test OK" || { log "already live but smoke test FAILED"; exit 12; }
+  exit 0
+fi
+
+TARBALL=$(mktemp /var/tmp/omni-release.XXXXXX); STAGE="$ROOT/releases/.incoming-$sha"
+trap 'rm -f "$TARBALL"; sudo rm -rf "$STAGE"' EXIT
+cat > "$TARBALL"
+
+log "verify tarball is commit $sha"
+# `git archive <commit>` records the commit id in a pax header: comment=<sha>
+embedded=$(gzip -dc "$TARBALL" | head -c 4096 | grep -a -o 'comment=[0-9a-f]\{40\}' | head -1 | cut -d= -f2 || true)
+[ "$embedded" = "$sha" ] || { log "REFUSED: tarball is commit '${embedded:-none}', not $sha"; exit 4; }
+
+log "unpack (aside; the live release is not touched)"
+sudo rm -rf "$STAGE"; sudo install -d -o omni -g omni "$STAGE"
+sudo -u omni tar -xzf "$TARBALL" -C "$STAGE"
+echo "$sha" | sudo -u omni tee "$STAGE/VERSION" >/dev/null
+
+if [ -f "$STAGE/prisma/schema.prisma" ]; then
+  log "dependencies + Prisma client"
+  (cd "$STAGE" && sudo -u omni npm ci --no-fund --no-audit && sudo -u omni npx --no-install prisma generate)
+else
+  log "no prisma/schema.prisma in this release: dependencies, generate, migrate not applicable"
+fi
+
+log "tests on the server"
+TESTOUT=$(mktemp)
+if ! (cd "$STAGE" && sudo -u omni node --test "test/*.test.js" "src/*.test.js" >"$TESTOUT" 2>&1); then
+  grep -E '^# (tests|pass|fail)' "$TESTOUT" || true; rm -f "$TESTOUT"
+  log "TESTS FAILED, not switching (previous release stays live)"; exit 10
+fi
+grep -E '^# (tests|pass|fail)' "$TESTOUT"; rm -f "$TESTOUT"
+
+if [ -f "$STAGE/prisma/schema.prisma" ]; then
+  log "migrations (migration role)"
+  # The URL is read by root and handed to the child only; never printed.
+  (cd "$STAGE" && sudo -u omni env "$(sudo grep '^DATABASE_URL=' /etc/omni/migrate.env)" npx --no-install prisma migrate deploy) \
+    || { log "MIGRATION FAILED, not switching (previous release stays live)"; exit 11; }
+  (cd "$STAGE" && sudo -u omni npm prune --omit=dev --no-fund --no-audit >/dev/null)
+fi
+
+sudo rm -rf "$REL"; sudo mv "$STAGE" "$REL"
+
+log "install proxy + process config from the release"
+CADDY_CHANGED=0
+sudo cmp -s "$REL/deploy/Caddyfile" /etc/omni/Caddyfile || { sudo install -m 0644 "$REL/deploy/Caddyfile" /etc/omni/Caddyfile; CADDY_CHANGED=1; }
+sudo install -m 0644 -o omni -g omni "$REL/deploy/ecosystem.config.cjs" "$ROOT/ecosystem.config.cjs"
+
+log "switch current -> $sha (previous: ${PREV:-none})"
+sudo -u omni ln -sfn "$REL" "$ROOT/current"
+pm2 startOrRestart "$ROOT/ecosystem.config.cjs" --only omni >/dev/null
+if [ "$CADDY_CHANGED" = 1 ] || ! pm2 describe caddy >/dev/null 2>&1; then
+  pm2 startOrRestart "$ROOT/ecosystem.config.cjs" --only caddy >/dev/null
+fi
+
+log "smoke test (unknown identity -> 401, booking -> 201)"
+if smoke; then
+  log "OK live commit: $(cat "$ROOT/current/VERSION")"
+  exit 0
+fi
+
+log "SMOKE TEST FAILED"
+if [ -z "$PREV" ] || [ ! -d "$PREV" ]; then
+  log "NO PREVIOUS RELEASE to roll back to: service is running the failed release"; exit 13
+fi
+log "rolling back to $PREV"
+sudo -u omni ln -sfn "$PREV" "$ROOT/current"
+pm2 startOrRestart "$ROOT/ecosystem.config.cjs" --only omni >/dev/null
+if smoke; then
+  log "rolled back: previous release is healthy ($(cat "$PREV/VERSION" 2>/dev/null || echo unknown)); this release did NOT go live"
+  exit 12
+fi
+log "ROLLBACK ALSO FAILED: service is unhealthy, needs a person (a migration may have changed the schema; fix forward)"
+exit 14

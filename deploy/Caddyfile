@@ -1,0 +1,21 @@
+# Proxy settings (kept in the repo). The public edge (nginx on the host) owns
+# 80/443 and forwards 54-146-122-43.sslip.io to this container on port 8080,
+# so Caddy listens on 8080 as an unprivileged user and does NOT manage
+# certificates itself (auto_https off).
+{
+	auto_https off
+	admin off
+	http_port 8080
+	log {
+		output stdout
+	}
+}
+
+:8080 {
+	# Plain HTTP arrives via the edge with X-Forwarded-Proto: http -> redirect.
+	@insecure header X-Forwarded-Proto http
+	redir @insecure https://{host}{uri} 308
+
+	encode gzip
+	reverse_proxy 127.0.0.1:3000
+}
