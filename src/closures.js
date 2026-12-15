@@ -63,7 +63,8 @@ function isValidDate(value) {
   const m = DATE_RE.exec(value);
   if (!m) return false;
   const [year, month, day] = [Number(m[1]), Number(m[2]), Number(m[3])];
-  const d = new Date(Date.UTC(year, month - 1, day));
+  const d = new Date(0);
+  d.setUTCFullYear(year, month - 1, day); // unlike Date.UTC, keeps years 0-99
   return (
     d.getUTCFullYear() === year
     && d.getUTCMonth() === month - 1
@@ -190,7 +191,12 @@ export function addClosure(store, actor, locationId, body) {
       && c.location === location.id
       && c.date === body.date,
   );
-  if (existing) return existing;
+  if (existing) {
+    // Idempotent on (tenant, location, date), but a corrected reason must not
+    // be silently dropped: that text is quoted back in booking refusals.
+    if (reason !== null) existing.reason = reason;
+    return existing;
+  }
 
   const seq = nextSeq(store);
   const closure = {
@@ -227,16 +233,21 @@ export function findClosureForInstant(store, location, utcIsoString) {
     throw new ValidationError('location is required');
   }
 
+  // Scoped on tenant AND location id, so a closure can never leak across
+  // tenants even if two tenants somehow shared a location id.
+  const here = list.filter(
+    (c) => c.tenant === location.tenant && c.location === location.id,
+  );
+
+  // Nothing closed here, so there is no date to compare and the zone is not
+  // needed: a location whose zone is missing or unusable keeps accepting
+  // bookings exactly as it did before closures existed.
+  if (here.length === 0) return null;
+
   // location.zone — the whole point of the feature — never a request's zone.
   const date = dateInZone(location.zone, utcIsoString);
 
-  // Scoped on tenant AND location id, so a closure can never leak across
-  // tenants even if two tenants somehow shared a location id.
-  return list.find(
-    (c) => c.tenant === location.tenant
-      && c.location === location.id
-      && c.date === date,
-  ) ?? null;
+  return here.find((c) => c.date === date) ?? null;
 }
 
 /**

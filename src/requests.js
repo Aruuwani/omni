@@ -90,7 +90,18 @@ export function create(store, actor, body) {
   // instant, so an ambiguous local time still raises AmbiguousLocalTime first
   // — and before the push/dispatch below, so a refused booking leaves no
   // request row and no notification behind.
-  const closure = findClosureForInstant(store, location, resolved.utc);
+  // Bookings are point-in-time (a single local_time, no duration), so only the
+  // start instant's date is judged.
+  let closure;
+  try {
+    closure = findClosureForInstant(store, location, resolved.utc);
+  } catch (err) {
+    // closures.js declares its own ValidationError (importing this file's
+    // would be an import cycle). Re-raise it as ours so app.js maps it to 400
+    // rather than 500 when a location's zone is unusable.
+    if (err?.name === 'ValidationError') throw new ValidationError(err.message);
+    throw err;
+  }
   if (closure) {
     throw new LocationClosedError(
       `Location ${location.id} is closed on ${closure.date} (${location.zone})`

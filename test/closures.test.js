@@ -155,11 +155,19 @@ test('closures do not leak to a sibling location or another tenant', () => {
   assert.equal(isLocationClosedOnInstant(store, loc(store, 'B1'), '2026-12-25T12:00:00Z'), false);
 });
 
-test('a bad instant or a zoneless location is a validation error, not a server-zone guess', () => {
+test('with a closure on file, a bad instant or a zoneless/unknown-zone location is a validation error, not a server-zone guess', () => {
   const store = makeStore();
+  addClosure(store, as(store, 'manager-a1'), 'A1', { date: '2026-12-25' });
+  store.closures.push({ id: 'C-X', tenant: 'A', location: 'X', date: '2026-12-25', reason: null, created_by: 'x', seq: 99 });
+
   assert.throws(() => isLocationClosedOnInstant(store, loc(store, 'A1'), 'not a date'), ClosuresValidationError);
   assert.throws(() => isLocationClosedOnInstant(store, { id: 'X', tenant: 'A' }, '2026-12-25T00:00:00Z'), ClosuresValidationError);
   assert.throws(() => isLocationClosedOnInstant(store, { id: 'X', tenant: 'A', zone: 'Mars/Olympus' }, '2026-12-25T00:00:00Z'), ClosuresValidationError);
+});
+
+test('with no closures at the location the zone is not needed, so the answer is simply false', () => {
+  const store = makeStore();
+  assert.equal(isLocationClosedOnInstant(store, { id: 'X', tenant: 'A' }, '2026-12-25T00:00:00Z'), false);
 });
 
 // --- enforcement in requests.create() ---------------------------------------
@@ -357,4 +365,46 @@ test('a closure marked after a booking exists does not change that booking', () 
 
   assert.equal(store.requests[0].id, request.id);
   assert.equal(store.requests[0].status, 'pending');
+});
+
+// --- fixes from code review ----------------------------------------------------
+
+test('re-marking a closed date with a corrected reason updates it; omitting it keeps the old one', () => {
+  const store = makeStore();
+  const manager = as(store, 'manager-a1');
+
+  const first = addClosure(store, manager, 'A1', { date: '2026-12-25', reason: 'Staff party' });
+  addClosure(store, manager, 'A1', { date: '2026-12-25' });
+  assert.equal(first.reason, 'Staff party');
+
+  const again = addClosure(store, manager, 'A1', { date: '2026-12-25', reason: 'Flooding' });
+  assert.equal(again.id, first.id);
+  assert.equal(again.reason, 'Flooding');
+  assert.equal(store.closures.length, 1);
+});
+
+test('years below 0100 are valid calendar dates', () => {
+  const store = makeStore();
+  assert.equal(addClosure(store, as(store, 'manager-a1'), 'A1', { date: '0050-01-01' }).date, '0050-01-01');
+});
+
+test('a location with an unusable zone still accepts bookings when it has no closures', () => {
+  const store = makeFakeStore({
+    locations: [{ id: 'A1', tenant: 'A' }], // no zone
+  });
+  const request = create(store, as(store, 'staff-a'), booking());
+  assert.equal(request.status, 'pending');
+});
+
+test('an unusable zone with a closure on file is a 400-class ValidationError from create(), not a raw closures error', () => {
+  const store = makeFakeStore({
+    locations: [{ id: 'A1', tenant: 'A', zone: 'Mars/Olympus' }],
+  });
+  addClosure(store, as(store, 'manager-a1'), 'A1', { date: '2026-12-25' });
+
+  assert.throws(
+    () => create(store, as(store, 'staff-a'), booking()),
+    (err) => err instanceof ValidationError && !(err instanceof LocationClosedError),
+  );
+  assert.equal(store.requests.length, 0);
 });
