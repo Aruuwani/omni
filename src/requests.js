@@ -7,11 +7,22 @@
 
 import { resolveInstant } from './time.js';
 import { dispatch } from './notify.js';
+import { findClosureForInstant } from './closures.js';
 
 export class ValidationError extends Error {
   constructor(message) {
     super(message);
     this.name = 'ValidationError';
+  }
+}
+
+// Subclasses ValidationError so app.js's statusForError maps a refused
+// booking to 400 via its existing `instanceof ValidationError` check, with no
+// change to app.js, while callers can still catch this precise type.
+export class LocationClosedError extends ValidationError {
+  constructor(message) {
+    super(message);
+    this.name = 'LocationClosedError';
   }
 }
 
@@ -72,6 +83,31 @@ export function create(store, actor, body) {
   // (src/app.js) are responsible for turning it into a 4xx response asking
   // for a disambiguating offset.
   const resolved = resolveInstant(body.local_time, body.zone, body.offset ?? null);
+
+  // Refuse a booking on a date the location is closed. The date is read in the
+  // LOCATION's own zone (location.zone), not body.zone. This must come after
+  // resolveInstant — the date can only be judged once we hold an absolute
+  // instant, so an ambiguous local time still raises AmbiguousLocalTime first
+  // — and before the push/dispatch below, so a refused booking leaves no
+  // request row and no notification behind.
+  // Bookings are point-in-time (a single local_time, no duration), so only the
+  // start instant's date is judged.
+  let closure;
+  try {
+    closure = findClosureForInstant(store, location, resolved.utc);
+  } catch (err) {
+    // closures.js declares its own ValidationError (importing this file's
+    // would be an import cycle). Re-raise it as ours so app.js maps it to 400
+    // rather than 500 when a location's zone is unusable.
+    if (err?.name === 'ValidationError') throw new ValidationError(err.message);
+    throw err;
+  }
+  if (closure) {
+    throw new LocationClosedError(
+      `Location ${location.id} is closed on ${closure.date} (${location.zone})`
+      + (closure.reason ? `: ${closure.reason}` : ''),
+    );
+  }
 
   const request = {
     id: body.id ?? nextRequestId(store),
