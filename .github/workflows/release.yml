@@ -48,15 +48,15 @@ jobs:
           [[ "$status" == identical || "$status" == behind ]] || { echo "::error::$SHA is not on main"; exit 1; }
       - name: Commit came through a merged pull request
         run: |
-          n=$(gh api "repos/$REPO/commits/$SHA/pulls" --jq '[.[] | select(.merged_at != null)] | length')
+          n=$(gh api "repos/$REPO/commits/$SHA/pulls" --jq '[.[] | select(.merged_at != null and .base.ref == "main")] | length')
           echo "merged PRs for commit: $n"
-          [ "$n" -ge 1 ] || { echo "::error::no merged PR for $SHA (not reviewed)"; exit 1; }
+          [ "$n" -ge 1 ] || { echo "::error::no PR merged into main for $SHA (not reviewed)"; exit 1; }
       - name: CI passed on this exact commit
         run: |
           result=$(gh api "repos/$REPO/commits/$SHA/check-runs?check_name=test" \
-            --jq '[.check_runs[] | select(.app.slug=="github-actions")] | sort_by(.completed_at) | last | .conclusion // "none"')
+            --jq '[.check_runs[] | select(.app.slug=="github-actions")] | sort_by(.started_at) | last | if . == null then "none" else "\(.status)/\(.conclusion // "none")" end')
           echo "ci 'test' conclusion for $SHA: $result"
-          [ "$result" = success ] || { echo "::error::CI has not passed on $SHA (got: $result)"; exit 1; }
+          [ "$result" = completed/success ] || { echo "::error::CI has not passed on $SHA (got: $result)"; exit 1; }
 
   build:
     name: build + test the exact commit

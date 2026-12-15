@@ -37,11 +37,27 @@ fi
 psql_admin() { "${PGRUN[@]}" "$BIN/psql" -h "$SOCK" -U omnipg -d "${1:-postgres}" -v ON_ERROR_STOP=1 -q; }
 
 if [ ! -f /etc/omni/app.env ]; then
+  # Env files are written FIRST, so a failure later can be re-run without
+  # losing the passwords the roles were given.
   MPW=$(openssl rand -hex 24); APW=$(openssl rand -hex 24)
+  umask 077
+  printf 'DATABASE_URL=postgresql://omni_migrate:%s@127.0.0.1:5432/omni\n' "$MPW" > /etc/omni/migrate.env
+  printf 'DATABASE_URL=postgresql://omni_app:%s@127.0.0.1:5432/omni\nPORT=3000\n' "$APW" > /etc/omni/app.env
+  chown root:root /etc/omni/migrate.env; chmod 0600 /etc/omni/migrate.env
+  chown root:omni /etc/omni/app.env;     chmod 0640 /etc/omni/app.env
+  # create-or-alter, so a half-finished earlier run is repaired, not fatal
   psql_admin postgres <<SQL
-CREATE ROLE omni_migrate LOGIN PASSWORD '$MPW' NOSUPERUSER NOCREATEDB NOCREATEROLE;
-CREATE ROLE omni_app     LOGIN PASSWORD '$APW' NOSUPERUSER NOCREATEDB NOCREATEROLE;
-CREATE DATABASE omni OWNER omni_migrate;
+DO \$\$ BEGIN
+  IF NOT EXISTS (SELECT FROM pg_roles WHERE rolname = 'omni_migrate') THEN
+    CREATE ROLE omni_migrate LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE;
+  END IF;
+  IF NOT EXISTS (SELECT FROM pg_roles WHERE rolname = 'omni_app') THEN
+    CREATE ROLE omni_app LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE;
+  END IF;
+END \$\$;
+ALTER ROLE omni_migrate PASSWORD '$MPW';
+ALTER ROLE omni_app     PASSWORD '$APW';
+SELECT 'CREATE DATABASE omni OWNER omni_migrate' WHERE NOT EXISTS (SELECT FROM pg_database WHERE datname = 'omni')\gexec
 REVOKE ALL ON DATABASE omni FROM PUBLIC;
 GRANT CONNECT ON DATABASE omni TO omni_app;
 SQL
@@ -52,11 +68,6 @@ GRANT USAGE ON SCHEMA public TO omni_app;
 ALTER DEFAULT PRIVILEGES FOR ROLE omni_migrate IN SCHEMA public GRANT SELECT, INSERT, UPDATE, DELETE ON TABLES TO omni_app;
 ALTER DEFAULT PRIVILEGES FOR ROLE omni_migrate IN SCHEMA public GRANT USAGE, SELECT ON SEQUENCES TO omni_app;
 SQL
-  umask 077
-  printf 'DATABASE_URL=postgresql://omni_migrate:%s@127.0.0.1:5432/omni\n' "$MPW" > /etc/omni/migrate.env
-  printf 'DATABASE_URL=postgresql://omni_app:%s@127.0.0.1:5432/omni\nPORT=3000\n' "$APW" > /etc/omni/app.env
-  chown root:root /etc/omni/migrate.env; chmod 0600 /etc/omni/migrate.env
-  chown root:omni /etc/omni/app.env;     chmod 0640 /etc/omni/app.env
   unset MPW APW
 fi
 echo "postgres: up, roles/database ready"
