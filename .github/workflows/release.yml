@@ -1,0 +1,103 @@
+name: release
+
+# Started by hand. Releases a commit only if (1) it is on main via a merged PR and
+# (2) CI passed on that SAME commit. One release at a time. Builds and tests the
+# exact commit and publishes a checksummed tarball as the release artifact.
+#
+# Honest scope: GitHub-hosted runners cannot reach the server (it accepts only a
+# personal SSH key, which must not live in GitHub secrets), so the last hop
+# (upload, migrations, restart, smoke test) is run by a person with
+# deploy/omni-release, which stops and keeps the previous release live if a
+# migration or the smoke test fails. See deploy/README.md.
+on:
+  workflow_dispatch:
+    inputs:
+      sha:
+        description: "Full 40-character commit SHA on main to release"
+        required: true
+        type: string
+
+# Nothing by default; each job asks for exactly what it needs.
+permissions: {}
+
+concurrency:
+  group: release
+  cancel-in-progress: false   # queue, never kill a release in flight
+
+jobs:
+  gate:
+    name: gate (reviewed + CI green on this exact commit)
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      checks: read
+      pull-requests: read
+    env:
+      GH_TOKEN: ${{ github.token }}
+      REPO: ${{ github.repository }}
+      SHA: ${{ inputs.sha }}
+    steps:
+      - name: SHA is a full commit id
+        run: |
+          [[ "$SHA" =~ ^[0-9a-f]{40}$ ]] || { echo "::error::sha must be 40 lowercase hex characters"; exit 1; }
+      - name: Commit is on main
+        run: |
+          status=$(gh api "repos/$REPO/compare/main...$SHA" --jq .status)
+          echo "compare main...$SHA: $status"
+          [[ "$status" == identical || "$status" == behind ]] || { echo "::error::$SHA is not on main"; exit 1; }
+      - name: Commit came through a merged pull request
+        run: |
+          n=$(gh api "repos/$REPO/commits/$SHA/pulls" --jq '[.[] | select(.merged_at != null)] | length')
+          echo "merged PRs for commit: $n"
+          [ "$n" -ge 1 ] || { echo "::error::no merged PR for $SHA (not reviewed)"; exit 1; }
+      - name: CI passed on this exact commit
+        run: |
+          result=$(gh api "repos/$REPO/commits/$SHA/check-runs?check_name=test" \
+            --jq '[.check_runs[] | select(.app.slug=="github-actions")] | sort_by(.completed_at) | last | .conclusion // "none"')
+          echo "ci 'test' conclusion for $SHA: $result"
+          [ "$result" = success ] || { echo "::error::CI has not passed on $SHA (got: $result)"; exit 1; }
+
+  build:
+    name: build + test the exact commit
+    needs: gate
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    env:
+      SHA: ${{ inputs.sha }}
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          ref: ${{ inputs.sha }}
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: 22
+      - name: Checked out the requested commit
+        run: test "$(git rev-parse HEAD)" = "$SHA"
+      - name: Tests
+        run: node --test "test/*.test.js" "src/*.test.js"
+      - name: Package
+        run: |
+          git archive --format=tar.gz -o "omni-$SHA.tgz" HEAD
+          sha256sum "omni-$SHA.tgz" | tee "omni-$SHA.tgz.sha256"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: omni-${{ inputs.sha }}
+          path: |
+            omni-${{ inputs.sha }}.tgz
+            omni-${{ inputs.sha }}.tgz.sha256
+          if-no-files-found: error
+          retention-days: 30
+      - name: Next step (manual last hop)
+        run: |
+          {
+            echo "### Release artifact ready for $SHA"
+            echo "Gate passed (on main, merged PR, CI green on this commit) and tests pass."
+            echo '```'
+            echo "gh run download ${{ github.run_id }} -n omni-$SHA && sha256sum -c omni-$SHA.tgz.sha256"
+            echo "ssh <server> \"sudo /usr/local/bin/omni-release release $SHA\" < omni-$SHA.tgz"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
