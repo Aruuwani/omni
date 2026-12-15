@@ -230,3 +230,131 @@ test('an ambiguous local time still raises AmbiguousLocalTime first', () => {
     AmbiguousLocalTime,
   );
 });
+
+// --- additional edge cases ---------------------------------------------------
+
+test('leap day: 2028-02-29 is a real date, 2026-02-29 is not', () => {
+  const store = makeStore();
+  const manager = as(store, 'manager-a1');
+
+  assert.equal(addClosure(store, manager, 'A1', { date: '2028-02-29' }).date, '2028-02-29');
+  assert.throws(() => addClosure(store, manager, 'A1', { date: '2026-02-29' }), ClosuresValidationError);
+  assert.equal(store.closures.length, 1);
+});
+
+test('reason: null is accepted, a non-string reason is rejected', () => {
+  const store = makeStore();
+  const manager = as(store, 'manager-a1');
+
+  assert.equal(addClosure(store, manager, 'A1', { date: '2026-12-25', reason: null }).reason, null);
+  assert.throws(() => addClosure(store, manager, 'A1', { date: '2026-12-26', reason: 5 }), ClosuresValidationError);
+});
+
+test('different dates at one location are stored as separate rows with rising ids', () => {
+  const store = makeStore();
+  const manager = as(store, 'manager-a1');
+
+  const a = addClosure(store, manager, 'A1', { date: '2026-12-25' });
+  const b = addClosure(store, manager, 'A1', { date: '2026-12-26' });
+
+  assert.notEqual(a.id, b.id);
+  assert.ok(a.seq < b.seq);
+  assert.equal(store.closures.length, 2);
+});
+
+test('the same date at two locations is two independent closures', () => {
+  const store = makeStore();
+  addClosure(store, as(store, 'manager-a1'), 'A1', { date: '2026-12-25' });
+  addClosure(store, as(store, 'manager-a2'), 'A2', { date: '2026-12-25' });
+
+  assert.equal(store.closures.length, 2);
+});
+
+test('Europe/London in summer: 23:30Z is already the next day under BST', () => {
+  const store = makeStore();
+  addClosure(store, as(store, 'manager-a3'), 'A3', { date: '2026-07-02' });
+  const a3 = loc(store, 'A3');
+
+  assert.equal(isLocationClosedOnInstant(store, a3, '2026-07-01T23:30:00Z'), true);
+  assert.equal(isLocationClosedOnInstant(store, a3, '2026-07-01T22:59:00Z'), false);
+});
+
+test('spring-forward day (London, 29 Mar 2026) keeps its boundaries on real zone data', () => {
+  const store = makeStore();
+  addClosure(store, as(store, 'manager-a3'), 'A3', { date: '2026-03-29' });
+  const a3 = loc(store, 'A3'); // GMT until 01:00Z, then BST
+
+  assert.equal(isLocationClosedOnInstant(store, a3, '2026-03-28T23:59:00Z'), false);
+  assert.equal(isLocationClosedOnInstant(store, a3, '2026-03-29T00:00:00Z'), true);
+  assert.equal(isLocationClosedOnInstant(store, a3, '2026-03-29T22:59:00Z'), true); // 23:59 BST
+  assert.equal(isLocationClosedOnInstant(store, a3, '2026-03-29T23:00:00Z'), false); // 00:00 BST, 30 Mar
+});
+
+test('an ISO string with an explicit offset is read as the same instant', () => {
+  const store = makeStore();
+  addClosure(store, as(store, 'manager-a1'), 'A1', { date: '2026-12-25' });
+
+  assert.equal(isLocationClosedOnInstant(store, loc(store, 'A1'), '2026-12-25T00:30:00+05:30'), true);
+  assert.equal(isLocationClosedOnInstant(store, loc(store, 'A1'), '2026-12-24T23:59:00+05:30'), false);
+});
+
+test('addClosure works against a store that has no getLocation function', () => {
+  const store = makeStore();
+  delete store.getLocation;
+
+  assert.equal(addClosure(store, as(store, 'manager-a1'), 'A1', { date: '2026-12-25' }).location, 'A1');
+});
+
+test('create() is unaffected by a closure at a different location or on a different date', () => {
+  const store = makeStore();
+  addClosure(store, as(store, 'manager-a2'), 'A2', { date: '2026-12-25' }); // A2, not A1
+  addClosure(store, as(store, 'manager-a1'), 'A1', { date: '2026-12-24' }); // A1, other date
+
+  const request = create(store, as(store, 'staff-a'), booking());
+  assert.equal(request.location, 'A1');
+});
+
+test('create() with no offset resolves through the zone, then is refused on a closed date', () => {
+  const store = makeStore();
+  addClosure(store, as(store, 'manager-a2'), 'A2', { date: '2026-12-25' });
+
+  assert.throws(
+    () => create(store, as(store, 'staff-a'), {
+      location: 'A2', local_time: '2026-12-25 10:00', zone: 'America/New_York',
+    }),
+    LocationClosedError,
+  );
+  assert.equal(store.requests.length, 0);
+});
+
+test('the refusal message has no trailing reason when none was recorded', () => {
+  const store = makeStore();
+  addClosure(store, as(store, 'manager-a1'), 'A1', { date: '2026-12-25' });
+
+  assert.throws(
+    () => create(store, as(store, 'staff-a'), booking()),
+    (err) => err instanceof LocationClosedError
+      && err.message === 'Location A1 is closed on 2026-12-25 (Asia/Kolkata)',
+  );
+});
+
+test('after a refusal the next valid booking is accepted and is the only stored request', () => {
+  const store = makeStore();
+  addClosure(store, as(store, 'manager-a1'), 'A1', { date: '2026-12-25' });
+  const staff = as(store, 'staff-a');
+
+  assert.throws(() => create(store, staff, booking()), LocationClosedError);
+  const ok = create(store, staff, booking({ local_time: '2026-12-27 09:00' }));
+
+  assert.deepEqual(store.requests.map((r) => r.id), [ok.id]);
+});
+
+test('a closure marked after a booking exists does not change that booking', () => {
+  const store = makeStore();
+  const request = create(store, as(store, 'staff-a'), booking());
+
+  addClosure(store, as(store, 'manager-a1'), 'A1', { date: '2026-12-25' });
+
+  assert.equal(store.requests[0].id, request.id);
+  assert.equal(store.requests[0].status, 'pending');
+});
